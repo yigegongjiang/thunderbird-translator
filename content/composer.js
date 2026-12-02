@@ -12,6 +12,7 @@
 
   let savedSelection = "";
   let savedRange = null;
+  let translating = false;
 
   // --- Keep selection updated ---
   // In a designMode document, selectionchange fires normally.
@@ -41,27 +42,37 @@
 
     // Translate selection command from popup (via background)
     if (message.command === "doTranslateSelection") {
-      if (!savedSelection || !savedRange) {
+      if (translating || !savedSelection || !savedRange) {
         port.postMessage({
           command: "translateSelectionDone",
           reqId: message.reqId,
           success: false,
-          error: "No text selected — highlight text in the email body first",
+          error: translating ? "Translation already in progress" : "No text selected — highlight text in the email body first",
         });
         return;
       }
 
+      const text = savedSelection;
+      const range = savedRange;
+      translating = true;
       try {
-        const translated = await sendTranslateRequest(savedSelection);
+        const translated = await sendTranslateRequest(text);
+        if (!document.body.contains(range.commonAncestorContainer) || range.toString().trim() !== text) {
+          throw new Error("The selected text changed during translation");
+        }
 
         // Restore selection and replace in-place (execCommand preserves undo)
         const sel = window.getSelection();
         sel.removeAllRanges();
-        sel.addRange(savedRange);
-        document.execCommand("insertText", false, translated);
+        sel.addRange(range);
+        if (!translated.trim() || !document.execCommand("insertText", false, translated)) {
+          throw new Error("Could not insert the translated text");
+        }
 
-        savedSelection = "";
-        savedRange = null;
+        if (savedRange === range) {
+          savedSelection = "";
+          savedRange = null;
+        }
 
         port.postMessage({ command: "translateSelectionDone", reqId: message.reqId, success: true });
       } catch (e) {
@@ -71,9 +82,16 @@
           success: false,
           error: e.message,
         });
+      } finally {
+        translating = false;
       }
       return;
     }
+  });
+
+  port.onDisconnect.addListener(() => {
+    for (const { reject } of pendingRequests.values()) reject(new Error("Translation service disconnected"));
+    pendingRequests.clear();
   });
 
   function sendTranslateRequest(text) {

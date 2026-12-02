@@ -11,6 +11,17 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) + [SemVer](https://semver.org/).
 
+## [1.12.1] - 2026-12-02
+
+### Fixed
+
+- 翻译期间编辑草稿会取消本次替换。服务漏掉段落或打乱链接格式时保留原文。
+- 配置了 API key 的 Ollama 可正常测试连接和刷新模型列表。
+
+### Security
+
+- 邮件片段和服务响应正文不写入诊断日志。服务请求不自动跟随重定向。
+
 ## [1.12.0] - 2026-09-11
 
 ### Fixed

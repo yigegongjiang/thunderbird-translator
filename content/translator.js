@@ -76,6 +76,13 @@
     }
   });
 
+  port.onDisconnect.addListener(() => {
+    for (const requests of [pendingRequests, exemptionPendingRequests, capabilityPendingRequests]) {
+      for (const { reject } of requests.values()) reject(new Error("Translation service disconnected"));
+      requests.clear();
+    }
+  });
+
   // `structured` tells the background whether the payload carries #n# / [[n]]
   // markers, so it can append the rules that keep them in the reply.
   function sendTranslateRequest(text, structured) {
@@ -270,21 +277,15 @@
       return true;
     }
 
-    // Fragments are written back in the order the model emitted them, not by
-    // marker id. Where the node sits is fixed by the DOM, so an EN->JA reply that
-    // legitimately fronts [[2]] would otherwise drop its words into the last node
-    // and render as gibberish. Output order keeps the sentence readable; when the
-    // markers do come back ascending the two orders are identical anyway.
-    // The ids are still checked, so a dropped, duplicated or invented marker
-    // rejects the block and sends it to the legacy retry.
+    // Changing marker order would attach a translation to the wrong link or
+    // styled node. Validate every fragment before touching the DOM.
     const parts = translation.split(/\[\[\s*(\d+)\s*\]\]/);
     const ordered = [];
-    const seen = new Set();
+    if (parts[0].trim()) return false;
     for (let i = 1; i < parts.length; i += 2) {
       const id = Number(parts[i]);
       const text = (parts[i + 1] ?? "").trim();
-      if (!text || seen.has(id) || id >= block.segments.length) return false;
-      seen.add(id);
+      if (!text || id !== ordered.length) return false;
       ordered.push(text);
     }
     if (ordered.length !== block.segments.length) return false;
@@ -319,7 +320,8 @@
       if (seg.node.parentElement?.tagName === "A") continue;
       if (seg.core.length < MIN_BLOCK_LENGTH) continue;
       const translated = await sendTranslateRequest(seg.core, false);
-      if (translated && translated.trim()) writeSegment(seg, translated.trim());
+      if (!translated?.trim()) throw new Error("The server returned an empty translation");
+      writeSegment(seg, translated.trim());
     }
   }
 
@@ -329,9 +331,11 @@
 
     if (!structured) {
       const parts = raw.split(/\n{2,}/);
+      if (parts.length !== blocks.length) throw new Error("The server changed paragraph boundaries");
       for (let i = 0; i < blocks.length; i++) {
-        const part = parts[i];
-        if (part && part.trim()) applyLegacy(blocks[i], part.trim());
+        if (!applyLegacy(blocks[i], parts[i].trim())) {
+          throw new Error("The server returned an incomplete paragraph");
+        }
       }
       return;
     }
@@ -393,6 +397,8 @@
 
       return { success: true };
     } catch (e) {
+      reloadPage();
+      translationCached = false;
       const msg = (e.message.includes("Failed to fetch") || e.message.includes("NetworkError"))
         ? "Server unreachable"
         : e.message;

@@ -132,7 +132,9 @@ async function loadSettings() {
 
 // --- Models ---
 async function loadModels(selectedModel, ollamaUrl) {
-  const result = await browser.runtime.sendMessage({ command: "getModels", ollamaUrl });
+  const result = await browser.runtime.sendMessage({
+    command: "getModels", ollamaUrl, ollamaApiKey: ollamaApiKeyInput.value.trim(),
+  });
 
   modelSelect.innerHTML = "";
 
@@ -178,7 +180,9 @@ async function loadModels(selectedModel, ollamaUrl) {
 
 // --- Detection Models ---
 async function loadDetectionModels(selectedModel, ollamaUrl) {
-  const result = await browser.runtime.sendMessage({ command: "getModels", ollamaUrl });
+  const result = await browser.runtime.sendMessage({
+    command: "getModels", ollamaUrl, ollamaApiKey: ollamaApiKeyInput.value.trim(),
+  });
 
   // Keep the "Same as Translate Model" blank option, then populate the rest
   detectionModelSelect.innerHTML = '<option value="">Same as Translate Model</option>';
@@ -247,8 +251,8 @@ const GOOGLE_ORIGIN = "https://translate.google.com/*";
 // Match patterns carry no port, so http://localhost:11434 becomes http://localhost/*
 function originPatternFromUrl(url) {
   try {
-    const { protocol, hostname } = new URL(url);
-    if (protocol !== "http:" && protocol !== "https:") return null;
+    const { protocol, hostname, username, password } = new URL(url);
+    if ((protocol !== "http:" && protocol !== "https:") || username || password) return null;
     return `${protocol}//${hostname}/*`;
   } catch {
     return null;
@@ -294,7 +298,9 @@ testBtn.addEventListener("click", async () => {
   if (!await ensureHostPermission(origin)) {
     showInlineStatus(ollamaTestStatus, permissionDeniedText(origin || url), true); return;
   }
-  const result = await browser.runtime.sendMessage({ command: "testConnection", ollamaUrl: url });
+  const result = await browser.runtime.sendMessage({
+    command: "testConnection", ollamaUrl: url, ollamaApiKey: ollamaApiKeyInput.value.trim(),
+  });
   if (result.success) {
     showInlineStatus(ollamaTestStatus, (browser.i18n.getMessage("connectionSuccess", [result.models.length]) || `Connected. ${result.models.length} models available.`), false);
     await loadModels(modelSelect.value, url);
@@ -313,9 +319,9 @@ testLibreBtn.addEventListener("click", async () => {
   }
   try {
     const base = url.replace(/\/+$/, "").replace(/\/translate$/, "");
-    const apiKey = libreApiKeyInput.value.trim();
-    const endpoint = base + "/languages" + (apiKey ? "?api_key=" + encodeURIComponent(apiKey) : "");
-    const resp = await fetch(endpoint);
+    const resp = await fetch(base + "/languages", {
+      credentials: "omit", redirect: "error", signal: AbortSignal.timeout(30000),
+    });
     if (!resp.ok) throw new Error("HTTP " + resp.status + " " + resp.statusText);
     const langs = await resp.json();
     if (!Array.isArray(langs)) throw new Error("Unexpected response format");

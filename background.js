@@ -264,9 +264,9 @@ function sendToComposePort(windowId, command, extra = {}) {
   });
 }
 
-function resolvePending(reqId, result) {
+function resolvePending(port, reqId, result) {
   const pending = pendingPopupRequests.get(reqId);
-  if (!pending) return;
+  if (!pending || pending.port !== port) return;
   clearTimeout(pending.timeoutId);
   pendingPopupRequests.delete(reqId);
   pending.resolve(result);
@@ -286,11 +286,11 @@ messenger.runtime.onConnect.addListener((port) => {
 
     port.onDisconnect.addListener(() => {
       if (tabId != null && portMap.get(tabId) === port) portMap.delete(tabId);
-      framePortMap.delete(fKey);
+      if (framePortMap.get(fKey) === port) framePortMap.delete(fKey);
       if (lastActivePort === port) {
         lastActivePort = portMap.size > 0 ? [...portMap.values()].at(-1) : null;
       }
-      if (tabId != null) detectedLangByTab.delete(tabId);
+      if (tabId != null && !portMap.has(tabId)) detectedLangByTab.delete(tabId);
       for (const [reqId, pending] of pendingPopupRequests.entries()) {
         if (pending.port === port) {
           clearTimeout(pending.timeoutId);
@@ -312,7 +312,7 @@ messenger.runtime.onConnect.addListener((port) => {
           // answers "zh-CN", which would never equal the "zh" target it is
           // compared against, so it has to be narrowed to the base code first.
           const cached = normalizeLangCode(detectedLang);
-          if (tabId != null && cached && !detectedLangByTab.has(tabId)) {
+          if (tabId != null && portMap.get(tabId) === port && cached && !detectedLangByTab.has(tabId)) {
             detectedLangByTab.set(tabId, cached);
           }
           port.postMessage({ id: message.id, success: true, translated });
@@ -386,7 +386,7 @@ messenger.runtime.onConnect.addListener((port) => {
       }
 
       if (["translateDone", "revertDone", "stateDone"].includes(message.command)) {
-        resolvePending(message.reqId, message);
+        resolvePending(port, message.reqId, message);
         return;
       }
 
@@ -418,7 +418,7 @@ messenger.runtime.onConnect.addListener((port) => {
     if (windowId != null) composePortMap.set(windowId, port);
 
     port.onDisconnect.addListener(() => {
-      if (windowId != null) composePortMap.delete(windowId);
+      if (windowId != null && composePortMap.get(windowId) === port) composePortMap.delete(windowId);
       for (const [reqId, pending] of pendingPopupRequests.entries()) {
         if (pending.port === port) {
           clearTimeout(pending.timeoutId);
@@ -442,7 +442,7 @@ messenger.runtime.onConnect.addListener((port) => {
         return;
       }
       if (message.command === "translateSelectionDone") {
-        resolvePending(message.reqId, message);
+        resolvePending(port, message.reqId, message);
       }
     });
     return;
@@ -472,8 +472,8 @@ function normalizeOpenaiUrl(url) {
 // Match patterns carry no port, so http://localhost:11434 becomes http://localhost/*
 function originPatternFromUrl(url) {
   try {
-    const { protocol, hostname } = new URL(url);
-    if (protocol !== "http:" && protocol !== "https:") return null;
+    const { protocol, hostname, username, password } = new URL(url);
+    if ((protocol !== "http:" && protocol !== "https:") || username || password) return null;
     return `${protocol}//${hostname}/*`;
   } catch {
     return null;
@@ -495,6 +495,15 @@ async function assertHostPermission(origin, label) {
   if (!await messenger.permissions.contains({ origins: [origin] })) {
     throw new Error(`Access to ${origin} has not been granted. Open Preferences and press Save to grant it.`);
   }
+}
+
+function fetchService(url, options = {}) {
+  return fetch(url, {
+    ...options,
+    credentials: "omit",
+    redirect: "error",
+    signal: AbortSignal.timeout(120000),
+  });
 }
 
 // --- Translation APIs ---
@@ -530,17 +539,17 @@ function buildTranslatePrompt(text, promptTemplate, targetLanguage, sourceLang, 
   const targetLangCode = (targetLanguage || "").toUpperCase();
   const sourceLangName = sourceLang ? (LANGUAGE_NAMES[sourceLang] || sourceLang.toUpperCase()) : "unknown";
   const sourceLangCode = sourceLang ? sourceLang.toUpperCase() : "auto";
-  const safeText = escapeForPrompt(text);
+  const replacements = {
+    SOURCE_LANG: sourceLangName, SOURCE_CODE: sourceLangCode,
+    TARGET_LANG: targetLangName, TARGET_CODE: targetLangCode,
+    targetLanguage: targetLangName, TEXT: escapeForPrompt(text),
+  };
+  replacements.text = replacements.TEXT;
   // The rules are appended before substitution, not after, so they may use the
   // same placeholders as the user's template.
   return (promptTemplate + (structured ? STRUCTURE_RULES : ""))
-    .replace(/{SOURCE_LANG}/g, sourceLangName)
-    .replace(/{SOURCE_CODE}/g, sourceLangCode)
-    .replace(/{TARGET_LANG}/g, targetLangName)
-    .replace(/{TARGET_CODE}/g, targetLangCode)
-    .replace(/{TEXT}/g, safeText)
-    .replace(/{targetLanguage}/g, targetLangName)
-    .replace(/{text}/g, safeText);
+    .replace(/\{(SOURCE_LANG|SOURCE_CODE|TARGET_LANG|TARGET_CODE|targetLanguage|TEXT|text)\}/g,
+      (_, key) => replacements[key]);
 }
 
 async function translateWithOllama(text, settings) {
@@ -551,7 +560,7 @@ async function translateWithOllama(text, settings) {
   const headers = { "Content-Type": "application/json" };
   if (ollamaApiKey) headers["Authorization"] = `Bearer ${ollamaApiKey}`;
 
-  const response = await fetch(`${ollamaUrl}/api/generate`, {
+  const response = await fetchService(`${ollamaUrl}/api/generate`, {
     method: "POST",
     headers,
     body: JSON.stringify({ model, prompt, stream: false }),
@@ -579,7 +588,7 @@ async function openaiChat(baseUrl, apiKey, model, prompt, label) {
   const headers = { "Content-Type": "application/json" };
   if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
+  const response = await fetchService(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -590,13 +599,11 @@ async function openaiChat(baseUrl, apiKey, model, prompt, label) {
   });
 
   if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`${label} error: ${response.status} ${response.statusText}`
-      + (detail ? ` - ${detail.substring(0, 200)}` : ""));
+    throw new Error(`${label} error: HTTP ${response.status}`);
   }
 
   const data = await response.json();
-  if (data?.error) throw new Error(`${label} API error: ${data.error.message || data.error}`);
+  if (data?.error) throw new Error(`${label} returned an API error`);
   const content = data?.choices?.[0]?.message?.content;
   if (typeof content !== "string") throw new Error(`Invalid response from ${label}`);
 
@@ -619,7 +626,7 @@ async function getOpenaiModels(openaiUrl, apiKey) {
   const headers = {};
   if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
 
-  const response = await fetch(`${baseUrl}/models`, { headers });
+  const response = await fetchService(`${baseUrl}/models`, { headers });
   if (!response.ok) throw new Error(`OpenAI-compatible API error: ${response.status} ${response.statusText}`);
 
   const data = await response.json();
@@ -634,7 +641,7 @@ async function translateWithGoogle(text, targetLanguage) {
   const params = new URLSearchParams({
     client: "gtx", sl: "auto", tl: targetLanguage, dt: "t", q: text,
   });
-  const response = await fetch(`https://translate.google.com/translate_a/single?${params}`, {
+  const response = await fetchService(`https://translate.google.com/translate_a/single?${params}`, {
     headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
   });
   if (!response.ok) throw new Error(`Google Translate error: ${response.status}`);
@@ -652,14 +659,13 @@ async function translateWithLibreTranslate(text, targetLanguage, libreUrl, libre
   const body = { q: text, source: "auto", target: targetLanguage };
   if (libreApiKey) body.api_key = libreApiKey;
 
-  const response = await fetch(endpoint, {
+  const response = await fetchService(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`LibreTranslate error: ${response.status} - ${err.substring(0, 100)}`);
+    throw new Error(`LibreTranslate error: HTTP ${response.status}`);
   }
   const data = await response.json();
   if (data?.translatedText) {
@@ -668,7 +674,7 @@ async function translateWithLibreTranslate(text, targetLanguage, libreUrl, libre
       detectedLang: data.detectedLanguage?.language || null,
     };
   }
-  if (data?.error) throw new Error(`LibreTranslate API error: ${data.error}`);
+  if (data?.error) throw new Error("LibreTranslate returned an API error");
   throw new Error("Invalid response from LibreTranslate");
 }
 
@@ -694,15 +700,15 @@ async function detectWithOllama(sample, settings) {
   const ollamaUrl = normalizeOllamaUrl(settings.ollamaUrl);
   const detectModel = (detectionModel || "").trim() || model;
   const promptTemplate = ollamaDetectPrompt || DEFAULT_DETECT_PROMPT;
-  const safeSample = sample.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const prompt = promptTemplate.replace(/{text}/g, safeSample).replace(/{TEXT}/g, safeSample);
+  const safeSample = escapeForPrompt(sample);
+  const prompt = promptTemplate.replace(/\{(?:text|TEXT)\}/g, () => safeSample);
 
   await assertHostPermission(originPatternFromUrl(ollamaUrl), "Ollama");
 
   const headers = { "Content-Type": "application/json" };
   if (ollamaApiKey) headers["Authorization"] = `Bearer ${ollamaApiKey}`;
 
-  const response = await fetch(`${ollamaUrl}/api/generate`, {
+  const response = await fetchService(`${ollamaUrl}/api/generate`, {
     method: "POST",
     headers,
     body: JSON.stringify({ model: detectModel, prompt, stream: false }),
@@ -711,7 +717,7 @@ async function detectWithOllama(sample, settings) {
 
   const raw = stripReasoning((await response.json()).response);
   const code = parseLangCode(raw);
-  if (!code) throw new Error(`Could not parse language code from Ollama detection: "${raw}"`);
+  if (!code) throw new Error("Could not parse language code from Ollama detection");
   return code;
 }
 
@@ -748,14 +754,13 @@ async function detectWithOpenAI(sample, settings) {
   const detectModel = (openaiDetectionModel || "").trim() || openaiModel;
   const safeSample = escapeForPrompt(sample);
   const prompt = (openaiDetectPrompt || DEFAULT_DETECT_PROMPT)
-    .replace(/{text}/g, safeSample)
-    .replace(/{TEXT}/g, safeSample);
+    .replace(/\{(?:text|TEXT)\}/g, () => safeSample);
 
   await assertHostPermission(originPatternFromUrl(baseUrl), "OpenAI-compatible API");
 
   const raw = await openaiChat(baseUrl, openaiApiKey, detectModel, prompt, "OpenAI-compatible detection");
   const code = parseLangCode(raw);
-  if (!code) throw new Error(`Could not parse language code from OpenAI-compatible detection: "${raw}"`);
+  if (!code) throw new Error("Could not parse language code from OpenAI-compatible detection");
   return code;
 }
 
@@ -780,7 +785,7 @@ async function shouldAutoTranslate(tabId) {
     }
     detectedLang = await detectLanguage(sample, settings);
     if (!detectedLang) {
-      console.log(`[Translator] language undetermined from ${sample.length} chars; translating: "${sample.slice(0, 60)}"`);
+      console.log(`[Translator] language undetermined from ${sample.length} chars; translating`);
       return { skip: false };
     }
     // Also spares menus.onShown its own on-demand detection later.
@@ -985,10 +990,12 @@ async function getMessageSample(tabId) {
   return cleanSample(`${msg.subject || ""}\n${body}`).slice(0, DETECT_SAMPLE_LIMIT);
 }
 
-async function getInstalledModels(ollamaUrl) {
+async function getInstalledModels(ollamaUrl, apiKey) {
   const url = normalizeOllamaUrl(ollamaUrl);
   await assertHostPermission(originPatternFromUrl(url), "Ollama");
-  const response = await fetch(`${url}/api/tags`);
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const response = await fetchService(`${url}/api/tags`, { headers });
   if (!response.ok) throw new Error(`Ollama error: ${response.status}`);
   return (await response.json()).models.map(m => m.name);
 }
@@ -1227,13 +1234,17 @@ messenger.composeAction.onClicked.addListener(async (tab) => {
 async function handleGetModels(message) {
   try {
     const settings = await getSettings();
-    return { success: true, models: await getInstalledModels(message.ollamaUrl || settings.ollamaUrl) };
+    return {
+      success: true,
+      models: await getInstalledModels(message.ollamaUrl || settings.ollamaUrl,
+        message.ollamaApiKey ?? settings.ollamaApiKey),
+    };
   } catch (e) { return { success: false, error: e.message }; }
 }
 
 async function handleTestConnection(message) {
   try {
-    return { success: true, models: await getInstalledModels(message.ollamaUrl) };
+    return { success: true, models: await getInstalledModels(message.ollamaUrl, message.ollamaApiKey) };
   } catch (e) { return { success: false, error: e.message }; }
 }
 
